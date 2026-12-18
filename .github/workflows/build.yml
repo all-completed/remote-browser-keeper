@@ -56,9 +56,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Node 24 LTS (supported to 2028-04): Node 20 is end-of-life since 2026-04-30
+      # (issue #38). Node only builds here — the app runs on Electron's own Node.
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
 
       # Before `npm ci`: @f-proj/ui-components is a git dependency on a PRIVATE repo,
