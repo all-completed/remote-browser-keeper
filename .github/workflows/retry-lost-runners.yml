@@ -1,0 +1,36 @@
+name: retry lost runners
+
+# Re-runs the failed jobs of a `build` run that failed only because GitHub had no runner for
+# them (issue #46). The rules, and the limit on attempts, are in
+# scripts/retry-lost-runners.mjs; test/retrylostrunners.test.mjs has real runs as cases.
+#
+# A re-run started with GITHUB_TOKEN fires this event again when it ends, so several lost
+# attempts in a row are each retried.
+#
+# SECURITY: `workflow_run` runs with the default branch's rights, whatever branch the build
+# was on. Never check out or run code, or use artifacts, of the triggering run here.
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions:
+  actions: write # re-run the jobs
+  checks: read # the annotation that says a job got no runner
+  contents: read # check out the script
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # No `ref`: for this event that is the default branch, not the triggering run's commit.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Re-run the build if it only lacked a runner
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/retry-lost-runners.mjs
