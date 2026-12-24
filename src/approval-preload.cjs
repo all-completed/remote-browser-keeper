@@ -52,5 +52,6 @@ contextBridge.exposeInMainWorld("keeperUnlock", {
   get: () => ipcRenderer.invoke("unlock:get"),
   approve: (requestId) => ipcRenderer.invoke("unlock:approve", { requestId }),
   deny: (requestId) => ipcRenderer.invoke("unlock:deny", { requestId }),
+  dismissDowngrades: () => ipcRenderer.invoke("unlock:dismiss-downgrades"),
   onChanged: (fn) => { ipcRenderer.on("unlock:changed", () => fn()); },
 });

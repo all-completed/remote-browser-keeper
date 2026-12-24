@@ -19,7 +19,7 @@ contextBridge.exposeInMainWorld("keeperApp", {
   onStatus: (cb) => ipcRenderer.on("app:status", (_e, status) => cb(status)),
   // The user moved to another page in the sidebar.
   page: (page) => ipcRenderer.send("app:page", page),
-  // Dismiss an in-app warning ("promptFailure" | "undelivered").
+  // Dismiss an in-app warning ("promptFailure" | "undelivered" | "unlockDowngrades").
   dismiss: (what) => ipcRenderer.send("app:dismiss", what),
   // Bring the approval window (issue #34) back up for what is waiting.
   showApproval: () => ipcRenderer.send("app:show-approval"),

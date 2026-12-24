@@ -216,6 +216,9 @@ it. See `src/outbox.js`.
   (`src/tls.js`).
 - The masked input is `spellcheck/autocomplete/autocorrect=off` and cleared after
   send (same hardening as the VNC paste dialog).
+- A headless Keeper's unlock is sealed end to end with hybrid post-quantum encryption
+  (ML-KEM-768 + X25519) when the daemon supports it, and a request that hides that support is
+  refused ([`docs/rbkeeper-unlock-v2.md`](docs/rbkeeper-unlock-v2.md)).
 - Auth: the Keeper uses your API key (`AC_API_KEY` env or `~/.ac-api-key`), so the
   service knows which user's sessions it may fill.
 

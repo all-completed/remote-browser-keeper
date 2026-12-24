@@ -3,6 +3,7 @@ import NoticeIcon from "@rsuite/icons/Notice";
 import { PageBody, PageHeader } from "@f-proj/ui-components";
 import { dismiss, showApproval } from "../lib/statusBridge.js";
 import { VAULT_PASSWORD } from "../lib/nav.js";
+import { DOWNGRADE_TITLE, DowngradeText } from "../components/UnlockRequest.jsx";
 
 // The warnings the tray shows, here as well — the Approvals page is where the user looks
 // when something they answered did not go through.
@@ -19,6 +20,11 @@ function Warnings({ status, go }) {
       {status.undelivered && (
         <Message type="error" showIcon closable onClose={() => dismiss("undelivered")} header="An answer never reached the service">
           {status.undelivered.why}
+        </Message>
+      )}
+      {status.unlockDowngrades?.length > 0 && (
+        <Message type="error" showIcon closable onClose={() => dismiss("unlockDowngrades")} header={DOWNGRADE_TITLE}>
+          <DowngradeText names={status.unlockDowngrades} />
         </Message>
       )}
       {status.outbox > 0 && (

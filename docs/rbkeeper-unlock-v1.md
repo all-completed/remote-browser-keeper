@@ -4,7 +4,9 @@ A **headless Keeper** is a daemon on a server. It cannot type a vault password. 
 restarts, it asks the owner's desktop Keeper for one, and the owner approves it with a
 click. This file is the desktop side: pinning a daemon, checking its request, and
 sealing the answer. Umbrella: vasyaod/remote-browser-service#81. This part:
-all-completed/remote-browser-keeper#26.
+all-completed/remote-browser-keeper#26. A daemon that supports it uses
+[`rbkeeper-unlock-v2`](rbkeeper-unlock-v2.md) instead; this file is what the two share, and
+what still serves older daemons.
 
 Code: `src/headless.js` (pure), wired up in `src/main.js` (section *Headless Keepers*).
 Shared test vector: `test/vectors/rbkeeper-unlock-v1-vectors.json`, a byte-for-byte copy of

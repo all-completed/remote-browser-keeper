@@ -18,7 +18,8 @@ remote-browser-keeper/
 │   └── file-structure.md   # this file
 ├── scripts/
 │   ├── tls-probe.mjs                # which TLS key exchange group the packaged app negotiates
-│   ├── tls-probe-installer.sh       # CI: the same, on this runner's own installer
+│   ├── unlock-probe.mjs             # CI: the packaged app seals an unlock with X-Wing
+│   ├── unpack-installer.sh          # CI: unpack this runner's own installer, for both probes
 │   └── ui-components-credential.sh  # CI: read access to the private @f-proj/ui-components
 ├── src/                    # Electron main process + the one preload (Node side)
 │   ├── main.js
@@ -52,7 +53,7 @@ remote-browser-keeper/
 | `declinereason.js` | The optional note a user attaches when **declining** (`DECLINE_PRESETS`, `DECLINE_REASON_MAX`, `normalizeDeclineReason`). Shared by the prompt UI and the main process, which re-normalizes whatever the renderer sends. Plain text meant for the agent — never a value. |
 | `onetimecode.js` | **One-time codes (field kind `code`) are never saved and never replayed** (issue #24): `isOneTimeCode`, `autofillValues` (the silent-fill decision — any code field sends the request to the prompt, even if an earlier build stored one) and `savableValues` (what `keeper:save-fields` may store — never a code, judged by the pending request's kinds). Pure; shared by the main process and the prompt, which hides the save control for a codes-only request. |
 | `ipcsender.js` | **Who may send a given IPC message.** `rendererUrl(page, …)` is the single definition of "one of our own documents" — used both to load a window and to check that a message really came from it; `refuseSender(sender, allowed)` is the decision. Pure; see [Windows & IPC](#windows--ipc). |
-| `headless.js` | **Headless Keepers** (rbkeeper-unlock-v1, issue #26): the `hk1_` id and `rbk1-` fingerprint of a daemon key, vault pins (`headless_keepers`), Ed25519 verification of an `unlock_request`, the replay guard, the comparison code, the HPKE seal of the unlock payload, and the service calls (register / delete a headless Keeper, revoke older boot tokens, enroll the new one with `secret_bound: false`). Pure apart from the injected `fetch`; see [`rbkeeper-unlock-v1.md`](rbkeeper-unlock-v1.md). |
+| `headless.js` | **Headless Keepers** (rbkeeper-unlock-v1, issue #26; -v2, issue #42): the `hk1_` id and `rbk1-` fingerprint of a daemon key, vault pins (`headless_keepers`), Ed25519 verification of an `unlock_request` / `unlock_request_v2` and the refusal of a downgraded one, the replay guard, the comparison code, the HPKE seal of the unlock payload (X25519 for v1, X-Wing for v2), and the service calls (register / delete a headless Keeper, revoke older boot tokens, enroll the new one with `secret_bound: false`). Pure apart from the injected `fetch`; see [`rbkeeper-unlock-v1.md`](rbkeeper-unlock-v1.md) and [`rbkeeper-unlock-v2.md`](rbkeeper-unlock-v2.md). |
 | `windowstate.js` | The window's remembered size, position and maximized state (`window.json` in Electron's userData), and the fallback to a centred default when the monitor it was on is gone. Ported from Getway Chat desktop. Pure. Opens **maximized** unless the saved state says `maximized: false` (issue #31) — so a first launch fills the screen; `main.js` applies it when the window is first shown, since Electron's `maximize()` would show a hidden window. |
 | `preload.cjs` | The main window's `contextBridge` preload (issue #28): `keeperApp` (page navigation + status, and *Show approval window*), `keeperHistory`, `keeperCards`, `savedFields`, `keeperPair`, `keeperVault`, `keeperHeadless`, `keeperSettings` — the same bridge names the separate windows' preloads used. No request bridge: nothing is answered from the main window (issue #34). |
 | `approval-preload.cjs` | The approval window's preload (issue #34): `keeper` (fill requests), `keeperUnlock`, and a read-only `keeperApp` (`state` / `onStatus`, for "N more waiting"). Nothing else — no history, cards, saved fields, pair QR or settings. |
@@ -106,7 +107,7 @@ navigation; the shell's empty drawer and burger are hidden (`.approval-shell` in
 `styles/app.css`) and the app icon is the title bar's icon. One fill request at a time,
 with "N more waiting after this one" under it.
 
-### Headless Keepers (rbkeeper-unlock-v1)
+### Headless Keepers (rbkeeper-unlock-v1, -v2)
 
 A page of the main window and a prompt of the approval window:
 
@@ -122,9 +123,13 @@ A page of the main window and a prompt of the approval window:
   comparison code, and offers **Deny** / **Approve**. Nothing is ever approved without a
   click, and closing the window is not an answer; the request stays in the tray and goes
   on `unlock_resolved` or after about 5 minutes.
+- **Headless Keeper request refused** — same component, same window: the daemon supports
+  the stronger encryption (v2) but its request arrived without it. There is no Approve, only
+  **Dismiss**. Until then it is also in the tray and on the Approvals page.
 
 The protocol, the pins and the failure behaviour are in
-[`rbkeeper-unlock-v1.md`](rbkeeper-unlock-v1.md).
+[`rbkeeper-unlock-v1.md`](rbkeeper-unlock-v1.md), and what v2 changes in
+[`rbkeeper-unlock-v2.md`](rbkeeper-unlock-v2.md).
 
 ### Windows & IPC
 
@@ -570,6 +575,22 @@ node scripts/tls-probe.mjs "dist/mac-arm64/Remote Browser Keeper.app/Contents/Ma
 ```
 
 It needs Node 24+ and `openssl`, dials only loopback, and uses a dummy key.
+
+### X-Wing check, and when to release it
+
+The `unlock` jobs unpack the installers just built and, on each released OS and arch, run the
+app's own `src/headless.js` and libraries in its own Electron (`scripts/unlock-probe.mjs`,
+issue #42). They fail unless it reproduces the shared rbkeeper-unlock-v2 vector byte for byte;
+a release is not published past a failure. Against a local build:
+
+```bash
+node scripts/unlock-probe.mjs dist/linux-unpacked/remote-browser-keeper
+```
+
+**Do not tag a version with rbkeeper-unlock-v2 before the service accepts
+`unlock_request_v2` in production** (vasyaod/remote-browser-service#195). With an older
+service, a daemon that speaks v2 falls back to a v1 request, which this version refuses as a
+downgrade. Pushing a `v*` tag is what publishes; a merge to `main` does not.
 
 ### Icons
 
