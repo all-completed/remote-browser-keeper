@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import QRCode from "qrcode";
 import { loadConfig, keeperWsUrl } from "./config.js";
+import { preferPostQuantum } from "./tls.js";
 import { createSecretStore } from "./secrets.js";
 import { loadCards, saveCards, autofillEnabled, isCardOnlyRequest, buildCardValues, cardOptions, mapCardToFields, hostFromUrl, findCardForDomain, approveDomain, approveAllSites, mergeRemoteCards, dropLegacyCardsFile } from "./cards.js";
 import { available as secureStorageAvailable } from "./securestore.js";
@@ -35,6 +36,9 @@ import {
 } from "./headless.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Before anything can connect: the WebSocket and every fetch below (issue #40).
+preferPostQuantum();
 
 // Renderer is built by Vite to ../renderer-dist — ONE document, app.html, the whole UI of
 // the one window (issue #28). With KEEPER_DEV=1, load from the Vite dev server instead for

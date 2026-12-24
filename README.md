@@ -210,6 +210,10 @@ it. See `src/outbox.js`.
 - The value travels `keeper → service` only; it is **never** in the agent-facing
   API response and is **never logged** (service redacts and the request-fill
   handler returns only status).
+- In transit, every connection to the service prefers the hybrid post-quantum key
+  exchange `X25519MLKEM768`, so traffic recorded today stays unreadable to a future
+  quantum computer. A service without it is still reached, with a classical exchange
+  (`src/tls.js`).
 - The masked input is `spellcheck/autocomplete/autocorrect=off` and cleared after
   send (same hardening as the VNC paste dialog).
 - Auth: the Keeper uses your API key (`AC_API_KEY` env or `~/.ac-api-key`), so the

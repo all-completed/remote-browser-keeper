@@ -17,6 +17,8 @@ remote-browser-keeper/
 ├── docs/
 │   └── file-structure.md   # this file
 ├── scripts/
+│   ├── tls-probe.mjs                # which TLS key exchange group the packaged app negotiates
+│   ├── tls-probe-installer.sh       # CI: the same, on this runner's own installer
 │   └── ui-components-credential.sh  # CI: read access to the private @f-proj/ui-components
 ├── src/                    # Electron main process + the one preload (Node side)
 │   ├── main.js
@@ -39,6 +41,7 @@ remote-browser-keeper/
 | --- | --- |
 | `main.js` | The whole main process: the tray lifecycle (a dock icon only while the window is open), the **Keeper WebSocket client** (connect/reconnect, `hello`/`ping`/`pong`, receive `fill_request`, send `fill_response`), the **main window** (its pages) and the **approval window** (the approval queue on screen and its render supervision — see [Windows & IPC](#windows--ipc)), the **tray menu** (service host + connection state, a page per entry, Quit), and **local history + screenshot storage** (see below). |
 | `config.js` | Resolves `{ baseUrl, apiKey }` — `RBS_URL` / default `https://rb.example.com`, and the API key from `AC_API_KEY` / `RBS_API_KEY` / `AC_API_KEY_FILE` / `~/.ac-api-key`. Also derives `keeperWsUrl`. |
+| `tls.js` | **Post-quantum key exchange** (issue #40): makes every TLS connection of the main process — the `ws` WebSocket and `fetch` — prefer the hybrid `X25519MLKEM768`, with the classical groups behind it for services that lack it. One process-wide setting, made at the top of `main.js`; see [Builds & CI](#builds--ci) for the check on the packaged app. |
 | `device.js` | This device's identity (`device.json` id, machine name, platform, app version) and the inert vault-state report sent on connect / shown in Settings — see [`device.json`](#devicejson--who-this-device-is). |
 | `enroll.js` | Trading the shared account key for a token of this device's own (issue #15): when to ask, what a service's answer means, and when a token has been revoked. Electron-free so the decision table is unit-tested. |
 | `devicetoken.js` | Where that token lives — `device-token.json`, OS-encrypted like the card store, per base URL. Never touches the account key. |
@@ -541,7 +544,7 @@ with **electron-builder** on a 3-runner matrix, each producing both architecture
 | `ubuntu-latest` | `AppImage`, `tar.gz` | x64, arm64 |
 | `windows-latest` | `nsis` installer, `portable` | x64, arm64 |
 
-Each job uploads a `remote-browser-keeper-<platform>` artifact. The build runs on
+Each build job uploads a `remote-browser-keeper-<platform>` artifact. The build runs on
 every branch push and via **workflow_dispatch**. Locally: `npm run dist` (current
 OS). electron-builder config lives in `package.json` under `build`.
 
@@ -552,6 +555,21 @@ README → *Building it*. The Linux job also runs `npm test`, and every job chec
 built CSS really carries the library's rules. rsuite and the library are
 devDependencies: vite bundles them into `renderer-dist/`, and the packaged app carries no
 copy of either package.
+
+### Key exchange check
+
+The `tls` jobs unpack the installers just built and start the app in them on its own OS and
+arch (macOS, Linux and Windows, x64 and arm64) against a local stand-in service, reading the
+negotiated TLS group off the wire (`scripts/tls-probe.mjs`, issue #40). They fail when the
+WebSocket or an HTTPS call does not negotiate `X25519MLKEM768`, or when a service that only
+knows `X25519` can no longer be reached; a release is not published past a failure. The
+setting itself is `src/tls.js`. Against a local build:
+
+```bash
+node scripts/tls-probe.mjs "dist/mac-arm64/Remote Browser Keeper.app/Contents/MacOS/Remote Browser Keeper"
+```
+
+It needs Node 24+ and `openssl`, dials only loopback, and uses a dummy key.
 
 ### Icons
 
