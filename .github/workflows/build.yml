@@ -123,6 +123,7 @@ jobs:
   # longer be reached. Needs no secret and no `npm ci`.
   tls:
     name: tls ${{ matrix.platform }}-${{ matrix.arch }}
+    needs: build
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -144,11 +145,11 @@ jobs:
         with:
           node-version: "24" # OpenSSL 3.5: the stand-in service must speak the hybrid group
 
-      - name: Download the released v0.2.0 installers (baseline measurement)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download v0.2.0 --repo "$GITHUB_REPOSITORY" --dir installers --pattern "RemoteBrowserKeeper-${{ matrix.platform }}-*"
+      - name: Download the installers
+        uses: actions/download-artifact@v4
+        with:
+          name: remote-browser-keeper-${{ matrix.platform }}
+          path: installers
 
       - name: Libraries for Electron (Linux)
         if: runner.os == 'Linux'
