@@ -33,8 +33,9 @@ on:
   push:
     branches: ["**"]
     tags: ["v*"]
-    # An empty commit changes no path and started no run here (issue #40): to repeat a run
-    # lost to runner capacity, use "Re-run failed jobs".
+    # An empty commit changes no path and started no run here (issue #40). A run lost to
+    # runner capacity is repeated by retry-lost-runners.yml (issue #46); past its limit, or
+    # for a workflow_dispatch run, use "Re-run failed jobs".
     paths-ignore:
       - "**.md"
       - "docs/**"

@@ -13,10 +13,12 @@ remote-browser-keeper/
 ├── README.md
 ├── .github/
 │   └── workflows/
-│       └── build.yml       # CI: build desktop artifacts for every OS + arch
+│       ├── build.yml       # CI: build desktop artifacts for every OS + arch
+│       └── retry-lost-runners.yml  # CI: re-run a build that got no runner
 ├── docs/
 │   └── file-structure.md   # this file
 ├── scripts/
+│   ├── retry-lost-runners.mjs       # CI: decides whether a failed build only lacked a runner
 │   ├── tls-probe.mjs                # which TLS key exchange group the packaged app negotiates
 │   ├── unlock-probe.mjs             # CI: the packaged app seals an unlock with X-Wing
 │   ├── unpack-installer.sh          # CI: unpack this runner's own installer, for both probes
@@ -560,6 +562,13 @@ README → *Building it*. The Linux job also runs `npm test`, and every job chec
 built CSS really carries the library's rules. rsuite and the library are
 devDependencies: vite bundles them into `renderer-dist/`, and the packaged app carries no
 copy of either package.
+
+When GitHub has no runner for a job it cancels the job after 15 minutes, and the run fails.
+[`retry-lost-runners.yml`](../.github/workflows/retry-lost-runners.yml) then re-runs the
+failed jobs by itself (issue #46), for branch and tag pushes, up to attempt 10. It does
+nothing if any job really failed or a person cancelled the run; the rules are in
+`scripts/retry-lost-runners.mjs`. It always runs from `main`, so a change to it takes effect
+only once merged.
 
 ### Key exchange check
 
