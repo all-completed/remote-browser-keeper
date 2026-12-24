@@ -33,6 +33,8 @@ on:
   push:
     branches: ["**"]
     tags: ["v*"]
+    # An empty commit changes no path and started no run here (issue #40): to repeat a run
+    # lost to runner capacity, use "Re-run failed jobs".
     paths-ignore:
       - "**.md"
       - "docs/**"
