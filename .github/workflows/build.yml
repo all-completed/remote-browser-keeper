@@ -116,12 +116,56 @@ jobs:
             dist/*.AppImage
             dist/*.tar.gz
 
+  # Which TLS key exchange group the app negotiates, on every released OS + arch (issue
+  # #40): the installers themselves are unpacked and started against a local stand-in
+  # service. Red if a WebSocket or HTTPS connection stops negotiating X25519MLKEM768 — an
+  # Electron or `ws` change could do that silently — or if a classical-only service can no
+  # longer be reached. Needs no secret and no `npm ci`.
+  tls:
+    name: tls ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, platform: mac, arch: arm64 }
+          - { os: macos-15-intel, platform: mac, arch: x64 }
+          - { os: ubuntu-latest, platform: linux, arch: x64 }
+          - { os: ubuntu-24.04-arm, platform: linux, arch: arm64 }
+          - { os: windows-latest, platform: win, arch: x64 }
+          - { os: windows-11-arm, platform: win, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24" # OpenSSL 3.5: the stand-in service must speak the hybrid group
+
+      - name: Download the released v0.2.0 installers (baseline measurement)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.2.0 --repo "$GITHUB_REPOSITORY" --dir installers --pattern "RemoteBrowserKeeper-${{ matrix.platform }}-*"
+
+      - name: Libraries for Electron (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+
+      - name: Measure the key exchange group
+        shell: bash
+        run: ./scripts/tls-probe-installer.sh installers
+
   # On a version tag (vX.Y.Z), gather the per-OS installers and publish a GitHub
   # Release. The Keeper Download page links to /releases/latest/download/<asset>, so
   # the asset names must be the canonical ones set via electron-builder artifactName.
   release:
     name: release
-    needs: build
+    needs: [build, tls]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
