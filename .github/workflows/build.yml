@@ -161,14 +161,69 @@ jobs:
 
       - name: Measure the key exchange group
         shell: bash
-        run: ./scripts/tls-probe-installer.sh installers
+        run: |
+          exe="$(./scripts/unpack-installer.sh installers)"
+          if [ "$RUNNER_OS" = Linux ]; then
+            # --no-sandbox: Chromium's SUID helper cannot be root-owned in an unpacked image.
+            xvfb-run -a node scripts/tls-probe.mjs "$exe" --no-sandbox
+          else
+            node scripts/tls-probe.mjs "$exe"
+          fi
 
+  # Whether the app seals a headless unlock with X-Wing on every released OS + arch (issue
+  # #42): the installers themselves are unpacked, and the code and libraries inside them are
+  # run in their own Electron against the shared vector. Needs no secret and no `npm ci`.
+  unlock:
+    name: unlock ${{ matrix.platform }}-${{ matrix.arch }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, platform: mac, arch: arm64 }
+          - { os: macos-15-intel, platform: mac, arch: x64 }
+          - { os: ubuntu-latest, platform: linux, arch: x64 }
+          - { os: ubuntu-24.04-arm, platform: linux, arch: arm64 }
+          - { os: windows-latest, platform: win, arch: x64 }
+          - { os: windows-11-arm, platform: win, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download the installers
+        uses: actions/download-artifact@v4
+        with:
+          name: remote-browser-keeper-${{ matrix.platform }}
+          path: installers
+
+      - name: Libraries for Electron (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+
+      - name: Seal with X-Wing inside the packaged app
+        shell: bash
+        run: |
+          exe="$(./scripts/unpack-installer.sh installers)"
+          node scripts/unlock-probe.mjs "$exe"
+
+  # RELEASE ORDER (issue #42): a version that speaks rbkeeper-unlock-v2 is tagged only once
+  # the service accepts `unlock_request_v2` in production — docs/file-structure.md, "Builds & CI".
+  #
   # On a version tag (vX.Y.Z), gather the per-OS installers and publish a GitHub
   # Release. The Keeper Download page links to /releases/latest/download/<asset>, so
   # the asset names must be the canonical ones set via electron-builder artifactName.
   release:
     name: release
-    needs: [build, tls]
+    needs: [build, tls, unlock]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

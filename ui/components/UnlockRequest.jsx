@@ -4,10 +4,32 @@ import { subscribeUnlock } from "../lib/unlockBridge.js";
 
 // ---------- A headless Keeper asking for the vault key (in the approval window, issue #34) ----------
 // A headless Keeper the user pinned has booted and asks for the vault key
-// (rbkeeper-unlock-v1). Approve seals the key to that boot only; Deny refuses. Nothing is
+// (rbkeeper-unlock-v1 / -v2). Approve seals the key to that boot only; Deny refuses. Nothing is
 // ever approved automatically. The code lets the user compare against what the daemon
 // printed on its console for this boot.
 const fmtTime = (ms) => new Date(ms).toLocaleString();
+
+// A request main refused because the daemon speaks v2 and only its v1 request arrived
+// (v2 spec §5). There is nothing to approve, so there is no Approve. Also shown on the main
+// window's Approvals page.
+export const DOWNGRADE_TITLE = "Headless Keeper request refused";
+export function DowngradeText({ names }) {
+  return (
+    <>
+      <strong>{names.join(", ")}</strong>: this daemon supports the stronger encryption, but the request arrived
+      without it. Nothing was sent. The service may be out of date, or something on the way may be tampering with
+      requests. Restart the daemon to ask again. If this comes back, don't approve it from an older Keeper.
+    </>
+  );
+}
+export function UnlockDowngrade({ names, onDismiss }) {
+  return (
+    <Panel bordered className="request">
+      <Message type="error" showIcon header={DOWNGRADE_TITLE}><DowngradeText names={names} /></Message>
+      <div className="actions"><Button onClick={onDismiss}>Dismiss</Button></div>
+    </Panel>
+  );
+}
 
 export function UnlockRequest({ req, busy, msg, onAnswer, now }) {
   const left = Math.max(0, Math.round((req.expires_at - now) / 1000));

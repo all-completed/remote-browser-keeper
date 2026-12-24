@@ -31,7 +31,7 @@ import { restore as restoreBounds, snapshot as snapshotBounds, MIN as MIN_BOUNDS
 import { isOneTimeCode, autofillValues, savableValues } from "./onetimecode.js";
 import {
   UNLOCK_TIMEOUT_MS, parsePublicKey, isValidName, pinEntry, pinTombstone, mergeHeadlessPins, activePins,
-  verifyUnlockRequest, createReplayGuard, buildUnlockPayload, sealUnlock, registerHeadless, deleteHeadless,
+  isUnlockRequest, verifyUnlockRequest, createReplayGuard, buildUnlockPayload, sealUnlock, registerHeadless, deleteHeadless,
   SecretBoundToken, enrollHeadlessDevice, revokeDevice, revokeOlderHeadless, unlockLogLine,
 } from "./headless.js";
 
@@ -287,7 +287,7 @@ function connect() {
     if (msg.type === "secret_request" && msg.request_id) { handleSecretRequest(msg); return; }
     // A headless Keeper restarted and asks for the vault key (headless.js). Only ever
     // shown for a pinned daemon with a valid signature; never answered without the user.
-    if (msg.type === "unlock_request" && msg.request_id) { void handleUnlockRequest(msg); return; }
+    if (isUnlockRequest(msg.type) && msg.request_id) { void handleUnlockRequest(msg); return; }
     if (msg.type === "unlock_resolved" && msg.request_id) {
       if (pendingUnlocks.has(msg.request_id)) {
         console.log(unlockLogLine("resolved-elsewhere", { request_id: msg.request_id, status: msg.status }));
@@ -1000,7 +1000,7 @@ function createApprovalWindow() {
       promptState.loaded = true;
       try { wc.send("keeper:request", promptState.payload); } catch { /* fail-prompt below */ }
     }
-    if (pendingUnlocks.size) { try { wc.send("unlock:changed"); } catch { /* pulled on mount */ } }
+    if (unlocksToShow()) { try { wc.send("unlock:changed"); } catch { /* pulled on mount */ } }
   });
   win.once("ready-to-show", () => {
     if (approvalWin !== win) return;
@@ -1055,17 +1055,17 @@ function presentApproval() {
 // only once it is painted (it appears by itself then — issue #3), an unlock request once
 // the document has painted.
 function revealApproval() {
-  if (!promptState && !pendingUnlocks.size) return;
+  if (!promptState && !unlocksToShow()) return;
   if (!approvalWin) createApprovalWindow();
   // Never force a not-yet-painted fill request on screen — that is the blank window again
   // — unless an unlock request already gives the window something to show.
-  if (promptState && !promptState.rendered && !pendingUnlocks.size) return;
+  if (promptState && !promptState.rendered && !unlocksToShow()) return;
   if (approvalPainted) presentApproval(); else showApprovalWhenPainted = true;
 }
 
 // Nothing is waiting for the user any more: the approval window has done its job.
 function settleApproval() {
-  if (promptState || queue.length || pendingUnlocks.size) return;
+  if (promptState || queue.length || unlocksToShow()) return;
   const win = approvalWin;
   if (win && !win.isDestroyed()) win.destroy(); // "closed" finds no request — nothing is answered
 }
@@ -1086,6 +1086,7 @@ function appStatus() {
     host,
     waiting: queue.length,
     unlocks: pendingUnlocks.size,
+    unlockDowngrades: [...downgradedUnlocks.values()].map((d) => d.name),
     outbox: outbox.size(),
     promptFailure: lastPromptFailure ? { reason: lastPromptFailure.reason, at: lastPromptFailure.at } : null,
     undelivered: lastUndelivered ? { why: lastUndelivered.why, at: lastUndelivered.at } : null,
@@ -1126,6 +1127,7 @@ ipcMain.on("app:dismiss", (e, what) => {
   if (!fromWindow(e, "app:dismiss", mainWin)) return;
   if (what === "promptFailure") lastPromptFailure = null;
   else if (what === "undelivered") lastUndelivered = null;
+  else if (what === "unlockDowngrades") dismissDowngrades();
   else return;
   updateTray();
 });
@@ -1270,7 +1272,7 @@ function failPrompt(requestId, reason) {
   updateTray();
   showNextPrompt();
   // An unlock request that was waiting on the window just thrown away gets a fresh one.
-  if (!approvalWin && pendingUnlocks.size) showUnlock();
+  if (!approvalWin && unlocksToShow()) showUnlock();
 }
 
 // Bring a queued request to the front: the tray lists everything awaiting approval, so a
@@ -1521,7 +1523,7 @@ ipcMain.handle("fields:forget-all", (e) => {
   catch (err) { return { ok: false, error: err.message }; }
 });
 
-// ---------- Headless Keepers (rbkeeper-unlock-v1 — headless.js, docs/rbkeeper-unlock-v1.md) ----------
+// ---------- Headless Keepers (headless.js, docs/rbkeeper-unlock-v1.md and -v2.md) ----------
 // A headless Keeper (a daemon on a server) holds no vault key at rest. On every boot it
 // asks this Keeper for one; the user approves it here, and the key travels sealed to that
 // boot's ephemeral key, so the service relaying it can't read it. Which daemons may ask
@@ -1530,6 +1532,12 @@ ipcMain.handle("fields:forget-all", (e) => {
 // Requests verified and waiting for the user: request_id -> verified request + timer.
 const pendingUnlocks = new Map();
 const unlockReplay = createReplayGuard();
+// Daemons whose request was refused because it arrived without the encryption they support
+// (v2 spec §5): headless_id -> what the owner is told, until they dismiss it or the daemon's
+// v2 request arrives. One per daemon, so a repeated request cannot pile them up.
+const downgradedUnlocks = new Map();
+const downgradesTold = createReplayGuard(); // the service replays a request on every reconnect
+const unlocksToShow = () => pendingUnlocks.size + downgradedUnlocks.size;
 
 async function handleUnlockRequest(msg) {
   const requestId = String(msg.request_id).slice(0, 128);
@@ -1542,6 +1550,17 @@ async function handleUnlockRequest(msg) {
     return;
   }
   const v = verifyUnlockRequest(msg, headlessPins);
+  if (v.reason === "downgrade") {
+    // The v1 offer that follows a v2 request is for older Keepers, not for this one. A marked
+    // nonce is only ever accepted with v2, so having accepted it means the v2 request came.
+    if (unlockReplay.has("n:" + v.nonce, "r:" + v.requestId)) return;
+    if (!downgradesTold.first("n:" + v.nonce)) return;
+    console.warn(unlockLogLine("refused", { request_id: v.requestId, headless_id: v.headlessId, name: v.name, reason: v.reason }));
+    downgradedUnlocks.set(v.headlessId, v);
+    updateTray();
+    showUnlock();
+    return;
+  }
   if (!v.ok) {
     console.warn(unlockLogLine("refused", { request_id: requestId, headless_id: msg.headless_id, reason: v.reason }));
     return;
@@ -1551,13 +1570,14 @@ async function handleUnlockRequest(msg) {
     console.warn(unlockLogLine("refused", { request_id: v.requestId, headless_id: v.headlessId, reason: "replay" }));
     return;
   }
+  if (v.v === 2) downgradedUnlocks.delete(v.headlessId);
   const now = Date.now();
   const timer = setTimeout(() => {
     console.log(unlockLogLine("expired", { request_id: v.requestId, name: v.name }));
     finishUnlock(v.requestId);
   }, UNLOCK_TIMEOUT_MS);
   pendingUnlocks.set(v.requestId, { ...v, receivedAt: now, expiresAt: now + UNLOCK_TIMEOUT_MS, timer, busy: false });
-  console.log(unlockLogLine("received", { request_id: v.requestId, headless_id: v.headlessId, boot_id: v.bootId, name: v.name }));
+  console.log(unlockLogLine("received", { request_id: v.requestId, headless_id: v.headlessId, boot_id: v.bootId, name: v.name, v: v.v }));
   updateTray();
   showUnlock();
 }
@@ -1573,11 +1593,23 @@ function finishUnlock(requestId) {
   settleApproval();
 }
 
-// What the approval window shows: the oldest pending request. Identifiers, the pin's name and
-// the comparison code only — nothing secret is in a request.
+// The owner has read that requests were refused as downgrades. Nothing goes to the service:
+// the request was never this Keeper's to answer.
+function dismissDowngrades() {
+  downgradedUnlocks.clear();
+  updateTray();
+  sendToApproval("unlock:changed");
+  settleApproval();
+}
+
+// What the approval window shows: the oldest pending request, else a refused downgrade.
+// Identifiers, the pin's name and the comparison code only — nothing secret is in a request.
 function currentUnlock() {
   const u = pendingUnlocks.values().next().value;
-  if (!u) return null;
+  if (!u) {
+    const names = [...downgradedUnlocks.values()].map((d) => d.name);
+    return names.length ? { downgraded: names } : null;
+  }
   return {
     request_id: u.requestId, name: u.name, headless_id: u.headlessId, boot_id: u.bootId,
     restarted_at: u.ts * 1000, expires_at: u.expiresAt, code: u.code, waiting: pendingUnlocks.size,
@@ -1604,12 +1636,12 @@ async function approveUnlock(requestId) {
     const revoked = await revokeOlderHeadless(cfg, u.name);
     minted = await enrollHeadlessDevice(cfg, { name: u.name, bootId: u.bootId, appVersion: app.getVersion() });
     const payload = buildUnlockPayload({ vaultKey, deviceToken: minted.token });
-    const sealed = await sealUnlock({ ephPub: u.ephPub, headlessId: u.headlessId, bootId: u.bootId, requestId, payload });
+    const sealed = await sealUnlock({ v: u.v, ephPub: u.ephPub, headlessId: u.headlessId, bootId: u.bootId, requestId, payload });
     if (!pendingUnlocks.has(requestId)) throw new Error("The request was resolved elsewhere meanwhile.");
-    if (!safeSend({ type: "unlock_response", request_id: requestId, enc: sealed.enc, ciphertext: sealed.ciphertext })) {
+    if (!safeSend({ type: "unlock_response", ...(u.v === 2 ? { v: 2 } : {}), request_id: requestId, enc: sealed.enc, ciphertext: sealed.ciphertext })) {
       throw new Error("The connection dropped — nothing was sent. Try again.");
     }
-    console.log(unlockLogLine("approved", { request_id: requestId, headless_id: u.headlessId, boot_id: u.bootId, name: u.name, revoked }));
+    console.log(unlockLogLine("approved", { request_id: requestId, headless_id: u.headlessId, boot_id: u.bootId, name: u.name, v: u.v, revoked }));
     finishUnlock(requestId);
     return { ok: true };
   } catch (e) {
@@ -1645,7 +1677,7 @@ function denyUnlock(requestId) {
 // (issue #34). Not render-supervised like a fill request: the unlock request is pulled
 // (unlock:get) and an unanswered one simply expires.
 function showUnlock() {
-  if (!pendingUnlocks.size) return;
+  if (!unlocksToShow()) return;
   if (!approvalWin) createApprovalWindow();
   sendToApproval("unlock:changed");
   if (approvalPainted) presentApproval(); else showApprovalWhenPainted = true;
@@ -1664,6 +1696,11 @@ ipcMain.handle("unlock:approve", async (e, { requestId } = {}) => {
 ipcMain.handle("unlock:deny", (e, { requestId } = {}) => {
   if (!fromWindow(e, "unlock:deny", approvalWin)) return { ok: false };
   return denyUnlock(String(requestId || ""));
+});
+ipcMain.handle("unlock:dismiss-downgrades", (e) => {
+  if (!fromWindow(e, "unlock:dismiss-downgrades", approvalWin)) return { ok: false };
+  dismissDowngrades();
+  return { ok: true };
 });
 
 // Pinning (the Headless Keepers page): the owner pastes the public key the daemon printed
@@ -2026,7 +2063,7 @@ function updateTray() {
   tray.setToolTip(`Remote Browser Keeper — ${state} · ${host}`);
   // A render failure is announced in the menu bar itself, since the surface that would
   // normally tell the user (the Approvals page) is the thing that just failed.
-  if (process.platform === "darwin") tray.setTitle(lastPromptFailure || lastUndelivered ? "⚠︎" : trayFallbackTitle);
+  if (process.platform === "darwin") tray.setTitle(lastPromptFailure || lastUndelivered || downgradedUnlocks.size ? "⚠︎" : trayFallbackTitle);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: `Service: ${host}`, enabled: false },
     // Use colored emoji dots: a plain "●" inherits the (gray) disabled-item text
@@ -2050,6 +2087,10 @@ function updateTray() {
     ...pendingMenuItems(),
     ...(pendingUnlocks.size ? [{
       label: `🔓 Headless Keeper waiting for approval (${pendingUnlocks.size})…`,
+      click: showUnlock,
+    }, { type: "separator" }] : []),
+    ...(downgradedUnlocks.size ? [{
+      label: "⚠︎ Headless Keeper refused: its request arrived without the stronger encryption…",
       click: showUnlock,
     }, { type: "separator" }] : []),
     // Every entry below opens the ONE window on that page (issue #28).

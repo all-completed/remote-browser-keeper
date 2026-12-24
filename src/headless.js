@@ -1,8 +1,8 @@
 // Headless Keeper unlock, desktop side (rbkeeper-unlock-v1, umbrella
-// vasyaod/remote-browser-service#81, Part 2).
+// vasyaod/remote-browser-service#81, Part 2; and rbkeeper-unlock-v2, issue #42).
 //
 // A headless Keeper daemon starts locked: it has no vault password and no device token.
-// On every boot it makes a fresh X25519 key pair (EK), signs an `unlock_request` with its
+// On every boot it makes a fresh key pair (EK), signs an `unlock_request` with its
 // long-lived Ed25519 identity key (IK), and the service relays that request to this
 // desktop Keeper. The owner compares a short code and clicks Approve. The desktop then
 // mints a fresh device token for that boot and HPKE-seals the vault key and that token to
@@ -15,18 +15,27 @@
 // service cannot forge or swap it. A request from an id with no pin, or one whose
 // signature fails against the pinned key, is never shown as approvable.
 //
+// v2 changes one thing: the EK is an X-Wing key (ML-KEM-768 + X25519) instead of X25519
+// alone, so an answer recorded today stays closed even if X25519 is broken later. A daemon
+// that speaks v2 marks the nonce of every request it signs, v1 requests included. That is
+// how a v1 request from it is recognised as a downgrade and refused.
+//
 // This module is pure (no electron) so all of it can be tested offline. The byte-level
 // rules shared with the daemon (Part 3) are the merged contract in
 // vasyaod/remote-browser-service docs/rbkeeper-unlock-v1.md (summarised for this side in
-// docs/rbkeeper-unlock-v1.md here), and its vectors are vendored verbatim as
-// test/vectors/rbkeeper-unlock-v1-vectors.json.
+// docs/rbkeeper-unlock-v1.md here) and rbkeeper-unlock-v2.md next to it. The vectors of
+// both are vendored verbatim in test/vectors/.
 import crypto from "node:crypto";
 import { CipherSuite, HkdfSha256 } from "@hpke/core";
 import { Chacha20Poly1305 } from "@hpke/chacha20poly1305";
 import { DhkemX25519HkdfSha256 } from "@hpke/dhkem-x25519";
+import { XWing } from "@hpke/hybridkem-x-wing";
 import { mergeFieldMaps } from "./vault.js";
 
-export const PROTOCOL = "rbkeeper-unlock-v1";
+// The one suite of v2, named in the request and signed with it (v2 spec §2).
+export const SUITE_V2 = "xwing-hkdf-sha256-chacha20poly1305";
+// The last 8 bytes of every nonce signed by a daemon that speaks v2 (v2 spec §3).
+const NONCE_MARKER = Buffer.from("RBKPQ-v2", "ascii");
 // How far a request's `ts` may sit from this clock (spec §5 step 4: |now − ts| ≤ 720 s).
 // The service enforces ±120 s on arrival. This is defence in depth against a service that
 // holds a request back and replays it later.
@@ -38,9 +47,15 @@ export const UNLOCK_TIMEOUT_MS = 5 * 60 * 1000;
 // after signing. Naming the signed set explicitly means no unsigned field can ride along
 // as if it had been signed.
 export const SIGNED_FIELDS = ["type", "headless_id", "boot_id", "eph_pub", "ts", "nonce"];
-// Everything a relayed frame may carry: the signed set, the signature, and the two fields
-// the service adds. Any other field makes the frame invalid (spec §4).
-const FRAME_FIELDS = new Set([...SIGNED_FIELDS, "sig", "request_id", "name"]);
+// Everything a relayed frame may carry besides the signed set: the signature, and the two
+// fields the service adds. Any other field makes the frame invalid (spec §4).
+const UNSIGNED_FIELDS = ["sig", "request_id", "name"];
+// The two request types. `v` is the protocol version, which also picks how to seal.
+const REQUESTS = new Map([
+  ["unlock_request", { v: 1, signed: SIGNED_FIELDS, ephPubLen: 32 }],
+  ["unlock_request_v2", { v: 2, signed: [...SIGNED_FIELDS, "suite"], ephPubLen: 1216 }],
+]);
+export const isUnlockRequest = (type) => REQUESTS.has(type);
 
 const NAME_RE = /^[A-Za-z0-9._-]{1,32}$/;
 // spec §2: the lowercase UUID from /proc/sys/kernel/random/boot_id (36 chars)
@@ -119,9 +134,9 @@ export function comparisonCode(ephPub, bootId) {
   return groups(sha256(ephPub, Buffer.from(String(bootId), "utf8")).subarray(0, 4).toString("hex").toUpperCase());
 }
 
-// HPKE info: utf8("rbkeeper-unlock-v1|" + headless_id + "|" + boot_id). This binds the
-// sealed payload to one daemon and one boot.
-export const unlockInfo = (headlessId, bootId) => Buffer.from(`${PROTOCOL}|${headlessId}|${bootId}`, "utf8");
+// HPKE info: utf8("rbkeeper-unlock-v<v>|" + headless_id + "|" + boot_id). This binds the
+// sealed payload to one protocol version, one daemon and one boot.
+export const unlockInfo = (headlessId, bootId, v = 1) => Buffer.from(`rbkeeper-unlock-v${v}|${headlessId}|${bootId}`, "utf8");
 
 // ---------- Ed25519 ----------
 
@@ -147,7 +162,7 @@ export function ed25519Verify(pub, msg, sig) {
 // The exact bytes the daemon signs.
 export function signedBytes(msg) {
   const o = {};
-  for (const k of SIGNED_FIELDS) o[k] = msg[k];
+  for (const k of REQUESTS.get(msg.type).signed) o[k] = msg[k];
   return Buffer.from(canonicalJson(o), "utf8");
 }
 
@@ -177,37 +192,48 @@ export function activePins(pins) {
 
 // ---------- the request ----------
 
-// Check a relayed unlock_request against the pins. Returns
-//   { ok: true, headlessId, bootId, requestId, ephPub, ts, name, code }
-// or { ok: false, reason } with reason one of malformed | unknown | bad-signature | stale.
+// Check a relayed unlock_request or unlock_request_v2 against the pins. Returns
+//   { ok: true, v, headlessId, bootId, requestId, ephPub, ts, nonce, name, code }
+// or { ok: false, reason } with reason one of
+//   malformed | unknown | bad-signature | stale | downgrade.
 // `name` always comes from the PIN. The service's `name` is only a label and is never
 // trusted.
 //
-// Malformed (spec §2, §4): a field outside the signed six + sig + request_id + name, a
+// Malformed (spec §2, §4): a field outside the signed ones + sig + request_id + name, a
 // missing field, a non-ASCII string, a `ts` that is not a non-negative integer, or a
-// value of the wrong shape (hk1_ id, UUID boot_id, 32-byte eph_pub, 16-byte nonce,
-// 64-byte sig).
+// value of the wrong shape (hk1_ id, UUID boot_id, eph_pub of 32 bytes in v1 and 1216 in
+// v2, 16-byte nonce, 64-byte sig, a v2 `suite` other than the one there is).
+//
+// Downgrade (v2 spec §5): a genuine, current v1 request from a daemon that speaks v2. Its
+// v2 request was withheld, or this is the v1 offer that follows the v2 request; the caller
+// tells the two apart. It is never approvable, so the answer still carries requestId,
+// headlessId, nonce, ts and name (what the owner is told), but no key to seal to.
 export function verifyUnlockRequest(msg, pins, { now = Date.now() } = {}) {
-  if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.type !== "unlock_request") return { ok: false, reason: "malformed" };
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return { ok: false, reason: "malformed" };
+  const kind = REQUESTS.get(msg.type);
+  if (!kind) return { ok: false, reason: "malformed" };
   for (const [k, v] of Object.entries(msg)) {
-    if (!FRAME_FIELDS.has(k)) return { ok: false, reason: "malformed" };
+    if (!kind.signed.includes(k) && !UNSIGNED_FIELDS.includes(k)) return { ok: false, reason: "malformed" };
     if (k === "ts") continue;
     if (typeof v !== "string" || !ASCII_RE.test(v)) return { ok: false, reason: "malformed" };
   }
   const { headless_id: id, boot_id: bootId, request_id: requestId, ts } = msg;
-  const ephPub = unb64(msg.eph_pub, 32);
+  const ephPub = unb64(msg.eph_pub, kind.ephPubLen);
   const nonce = unb64(msg.nonce, 16);
   const sig = unb64(msg.sig, 64);
   if (typeof id !== "string" || !ID_RE.test(id) || typeof bootId !== "string" || !BOOT_ID_RE.test(bootId)
     || typeof requestId !== "string" || !requestId || requestId.length > 128 || !Number.isSafeInteger(ts) || ts < 0
-    || !ephPub || !nonce || !sig) {
+    || !ephPub || !nonce || !sig || (kind.v === 2 && msg.suite !== SUITE_V2)) {
     return { ok: false, reason: "malformed" };
   }
   const pin = activePins(pins)[id]; // activePins already dropped a pin whose key does not derive this id
   if (!pin) return { ok: false, reason: "unknown" };
   if (!ed25519Verify(unb64(pin.ed25519_pub, 32), signedBytes(msg), sig)) return { ok: false, reason: "bad-signature" };
   if (Math.abs(Math.floor(now / 1000) - ts) > MAX_SKEW_SEC) return { ok: false, reason: "stale" };
-  return { ok: true, headlessId: id, bootId, requestId, ephPub, ts, nonce: msg.nonce, name: pin.name, code: comparisonCode(ephPub, bootId) };
+  const known = { headlessId: id, requestId, ts, nonce: msg.nonce, name: pin.name };
+  // Only after the signature: the marker means something because the daemon signed it.
+  if (kind.v === 1 && nonce.subarray(-NONCE_MARKER.length).equals(NONCE_MARKER)) return { ok: false, reason: "downgrade", ...known };
+  return { ok: true, v: kind.v, ...known, bootId, ephPub, code: comparisonCode(ephPub, bootId) };
 }
 
 // Requests already seen in this run, by nonce and by request_id. The service rejects
@@ -225,13 +251,17 @@ export function createReplayGuard(limit = 512) {
       }
       return true;
     },
+    // whether every one of these keys was accepted before
+    has: (...keys) => keys.every((k) => seen.has(k)),
   };
 }
 
-// ---------- HPKE seal (RFC 9180 base mode, X25519 / HKDF-SHA256 / ChaCha20-Poly1305) ----------
+// ---------- HPKE seal (RFC 9180 base mode, HKDF-SHA256 / ChaCha20-Poly1305) ----------
 
-const suite = new CipherSuite({ kem: new DhkemX25519HkdfSha256(), kdf: new HkdfSha256(), aead: new Chacha20Poly1305() });
-export const hpkeSuite = suite;
+// By protocol version, the KEM is all that differs: X25519 in v1, X-Wing in v2.
+const suiteWith = (kem) => new CipherSuite({ kem, kdf: new HkdfSha256(), aead: new Chacha20Poly1305() });
+const SUITES = { 1: suiteWith(new DhkemX25519HkdfSha256()), 2: suiteWith(new XWing()) };
+export const hpkeSuite = SUITES[1];
 
 // The sealed plaintext: canonical JSON of
 //   { v: 1, vault: { password, format, salt? }, device_token, issued_at }
@@ -243,12 +273,14 @@ export function buildUnlockPayload({ vaultKey, deviceToken, now = Date.now() }) 
   return { v: 1, vault, device_token: deviceToken, issued_at: Math.floor(now / 1000) };
 }
 
-// Seal `payload` to the boot's EK. aad = utf8(request_id). `ekm` (the sender's
+// Seal `payload` to the boot's EK, the way version `v` of the request asks for.
+// aad = utf8(request_id). `ekm` (the sender's
 // ephemeral key material) exists only so test vectors are deterministic. Production
 // leaves it unset, so a fresh random sender key is used.
-export async function sealUnlock({ ephPub, headlessId, bootId, requestId, payload, ekm }) {
+export async function sealUnlock({ v = 1, ephPub, headlessId, bootId, requestId, payload, ekm }) {
+  const suite = SUITES[v];
   const recipientPublicKey = await suite.kem.deserializePublicKey(new Uint8Array(ephPub));
-  const sender = await suite.createSenderContext({ recipientPublicKey, info: unlockInfo(headlessId, bootId), ...(ekm ? { ekm } : {}) });
+  const sender = await suite.createSenderContext({ recipientPublicKey, info: unlockInfo(headlessId, bootId, v), ...(ekm ? { ekm } : {}) });
   const pt = Buffer.from(canonicalJson(payload), "utf8");
   try {
     const ct = await sender.seal(pt, Buffer.from(String(requestId), "utf8"));
@@ -259,9 +291,10 @@ export async function sealUnlock({ ephPub, headlessId, bootId, requestId, payloa
 }
 
 // The daemon's half, used here by the tests and the shared vector.
-export async function openUnlock({ ephPriv, headlessId, bootId, requestId, enc, ciphertext }) {
+export async function openUnlock({ v = 1, ephPriv, headlessId, bootId, requestId, enc, ciphertext }) {
+  const suite = SUITES[v];
   const recipientKey = await suite.kem.deserializePrivateKey(new Uint8Array(ephPriv));
-  const r = await suite.createRecipientContext({ recipientKey, enc: unb64(enc), info: unlockInfo(headlessId, bootId) });
+  const r = await suite.createRecipientContext({ recipientKey, enc: unb64(enc), info: unlockInfo(headlessId, bootId, v) });
   const pt = await r.open(unb64(ciphertext), Buffer.from(String(requestId), "utf8"));
   return JSON.parse(Buffer.from(pt).toString("utf8"));
 }
@@ -356,7 +389,7 @@ export async function revokeOlderHeadless(cfg, name, keepId = null, { fetchImpl 
 
 // The only fields an unlock log line may carry: identifiers and outcomes. Never a key,
 // token, password, ciphertext or signature.
-const LOGGABLE = ["request_id", "headless_id", "boot_id", "name", "reason", "status", "revoked"];
+const LOGGABLE = ["request_id", "headless_id", "boot_id", "name", "v", "reason", "status", "revoked"];
 export function unlockLogLine(event, fields = {}) {
   const parts = [];
   for (const k of LOGGABLE) if (fields[k] != null) parts.push(`${k}=${String(fields[k]).slice(0, 80)}`);

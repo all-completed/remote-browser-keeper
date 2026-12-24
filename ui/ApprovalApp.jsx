@@ -5,7 +5,7 @@ import { getLatest, subscribe } from "./lib/promptBridge.js";
 import { getStatus, subscribeStatus } from "./lib/statusBridge.js";
 import { ImageViewerProvider } from "./components/ImageViewer.jsx";
 import FillRequest from "./components/FillRequest.jsx";
-import { UnlockRequest, useUnlock } from "./components/UnlockRequest.jsx";
+import { UnlockDowngrade, UnlockRequest, useUnlock } from "./components/UnlockRequest.jsx";
 
 // The small approval window (issue #34): the request waiting for the user, in a window of
 // its own so the main window never has to come up for it. One request on screen at a time,
@@ -21,6 +21,7 @@ export default function ApprovalApp() {
   useEffect(() => subscribe(setReq), []);
   useEffect(() => subscribeStatus(setStatus), []);
   const unlock = useUnlock();
+  const downgraded = unlock.req && unlock.req.downgraded; // refused, not waiting for an answer
   const moreFills = Math.max(0, ((status && status.waiting) || 0) - (req ? 1 : 0));
 
   return (
@@ -28,11 +29,12 @@ export default function ApprovalApp() {
       <AppShell brand={BRAND} nav={[]} sidebar="drawer" className="approval-shell">
         <PageHeader
           icon={<img src={BRAND.icon} alt="" className="approval-icon" />}
-          title={unlock.req && !req ? "Approve a headless Keeper" : "Approve a request"}
+          title={!unlock.req || req ? "Approve a request" : downgraded ? "Headless Keeper" : "Approve a headless Keeper"}
         />
         <PageBody>
           <div className="approval-wrap">
-            {unlock.req && <UnlockRequest {...unlock} req={unlock.req} onAnswer={unlock.answer} />}
+            {downgraded && <UnlockDowngrade names={downgraded} onDismiss={() => window.keeperUnlock.dismissDowngrades()} />}
+            {unlock.req && !downgraded && <UnlockRequest {...unlock} req={unlock.req} onAnswer={unlock.answer} />}
             {req && <FillRequest key={req.request_id} req={req} />}
             {req && moreFills > 0 && (
               <p className="muted small">{moreFills} more request{moreFills === 1 ? "" : "s"} waiting after this one.</p>
